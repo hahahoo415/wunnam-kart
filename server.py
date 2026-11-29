@@ -14,8 +14,10 @@ async def deliver(ws, payload):
     except (ConnectionError, RuntimeError, asyncio.TimeoutError):
         if not ws.closed:
             asyncio.create_task(ws.close(code=1013, message=b'Slow connection'))
+def racers(r): return [p for p in r['players'].values() if not p.get('observer')]
+def public(p): return {**{k:v for k,v in p.items() if k not in ('ws','token','saved','last_state')},'correct':p['saved'].get('correct',0),'attempts':p['saved'].get('attempts',0),'connected':p['ws'] is not None and not p['ws'].closed}
 async def broadcast(r,typ,**kw):
-    players=[{k:v for k,v in p.items() if k not in ('ws','token','saved','last_state')} for p in r['players'].values()]
+    players=[public(p) for p in racers(r)]
     base=dict(type=typ,players=players,host=r['host'],room=r['code'],paused=r.get('paused',0),allow=r.get('allow',False),at=r['at'],duration=r['duration'],laps=r['laps'],deadline=r['deadline'],track=r.get('track','village'),now=now(),**{k:v for k,v in kw.items() if k not in ('at','duration','now')})
     clients=[p for p in r['players'].values() if p['ws'] is not None and not p['ws'].closed]
     if typ=='snapshot':
@@ -48,9 +50,9 @@ async def ws_handler(req):
             if resume:
                 pid=resume['id'];old=resume['ws'];resume['ws']=ws
                 if old and old is not ws: await old.close()
-            else: r['players'][pid]=dict(id=pid,name=str(m.get('name') or 'Racer')[:16],i=i,p=0,lane=0,rank=0,ws=ws,token=secrets.token_hex(24),saved={})
+            else: r['players'][pid]=dict(id=pid,name=str(m.get('name') or 'Racer')[:16],i=i,p=0,lane=0,rank=0,ws=ws,token=secrets.token_hex(24),saved={},observer=typ=='create' and m.get('observer') is True)
             p=r['players'][pid]
-            await ws.send_json(dict(type='session',token=p['token'],id=pid,room=r['code'],host=r['host'],players=[{k:v for k,v in q.items() if k not in ('ws','token','saved','last_state')} for q in r['players'].values()],at=r['at'],now=now(),duration=r['duration'],laps=r['laps'],deadline=r['deadline'],track=r['track'],paused=r['paused'],ended=r['ended'],saved=p['saved'],allow=r['allow']))
+            await ws.send_json(dict(type='session',token=p['token'],id=pid,room=r['code'],host=r['host'],players=[public(q) for q in racers(r)],at=r['at'],now=now(),duration=r['duration'],laps=r['laps'],deadline=r['deadline'],track=r['track'],paused=r['paused'],ended=r['ended'],saved=p['saved'],allow=r['allow']))
             if not r['at']: await broadcast(r,'lobby')
         elif r and r['host']==pid and typ in ('pause','resume','stop','allow'):
             if typ=='allow': r['allow']=bool(m.get('allow'))
@@ -59,9 +61,9 @@ async def ws_handler(req):
                 elif typ=='resume' and r['paused']: r['at']+=now()-r['paused']+3000;r['deadline']+=now()-r['paused']+3000 if r['deadline'] else 0;r['paused']=0
                 elif typ=='stop':
                     r['ended']=True;r['paused']=0
-                    for j,q in enumerate(sorted(r['players'].values(),key=lambda q:(q['rank'] or 999,-q['p'])),1):q['rank']=j
+                    for j,q in enumerate(sorted(racers(r),key=lambda q:(q['rank'] or 999,-q['p'])),1):q['rank']=j
             await broadcast(r,'control',ended=r['ended'])
-        elif r and r['host']==pid and ((typ=='start' and not r['at']) or (typ=='rematch' and r['at'] and all(p['rank'] for p in r['players'].values()))):
+        elif r and r['host']==pid and racers(r) and ((typ=='start' and not r['at']) or (typ=='rematch' and r['at'] and all(p['rank'] for p in racers(r)))):
             r['track']=m.get('track') if m.get('track') in ('village','ice','santa') else r.get('track','village')
             r['at']=now()+4000
             r['rank']=0
@@ -72,14 +74,14 @@ async def ws_handler(req):
             r['deadline']=0
             r['ended']=False;r['paused']=0
             r['pending'].clear()
-            for j,p in enumerate(r['players'].values()):
+            for j,p in enumerate(racers(r)):
                 p.update(p=0,rank=0,finish_ms=None,last_attack=0,saved={},lane=[-.65,-.22,.22,.65][j%4])
             await broadcast(r,'start',now=now(),at=r['at'],duration=r['duration'])
-        elif r and not r['paused'] and typ=='attack' and r['at'] and now()>=r['at'] and not r['ended']:
+        elif r and not r['players'][pid].get('observer') and not r['paused'] and typ=='attack' and r['at'] and now()>=r['at'] and not r['ended']:
             player=r['players'][pid];kind=m.get('kind');t=now()
             if player['rank'] or kind not in ('missile','fog','water','lightning') or t-player.get('last_attack',0)<1400:continue
             player['last_attack']=t
-            others=[q for q in r['players'].values() if q['id']!=pid and not q['rank']]
+            others=[q for q in racers(r) if q['id']!=pid and not q['rank']]
             if kind=='fog': targets=[q for q in others if q['p']<player['p']]
             elif kind=='lightning':targets=others
             else:
@@ -101,7 +103,7 @@ async def ws_handler(req):
                 if owner:
                     try: await owner['ws'].send_json(dict(type='hitCam',kind=pending[2],blocked=bool(m.get('blocked')),target={k:victim[k] for k in ('id','name','i')}))
                     except (ConnectionError,RuntimeError,AttributeError): pass
-        elif r and not r['paused'] and not r['ended'] and typ=='banana' and r['at'] and now()>=r['at']:
+        elif r and not r['players'][pid].get('observer') and not r['paused'] and not r['ended'] and typ=='banana' and r['at'] and now()>=r['at']:
             player=r['players'][pid]
             try:
                 z=float(m['z']);lane=float(m['l']); ident=str(m['id'])[:32]
@@ -110,11 +112,11 @@ async def ws_handler(req):
             for q in list(r['players'].values()):
                 try: await q['ws'].send_json(dict(type='banana',owner=pid,z=z,l=lane,id=ident))
                 except (ConnectionError,RuntimeError,AttributeError): pass
-        elif r and typ=='removeBanana' and r['at']:
+        elif r and not r['players'][pid].get('observer') and typ=='removeBanana' and r['at']:
             for q in list(r['players'].values()):
                 try: await q['ws'].send_json(dict(type='removeBanana',id=str(m.get('id',''))[:32]))
                 except (ConnectionError,RuntimeError,AttributeError): pass
-        elif r and not r['paused'] and typ=='state' and r['at'] and now()>=r['at']-100:
+        elif r and not r['players'][pid].get('observer') and not r['paused'] and typ=='state' and r['at'] and now()>=r['at']-100:
             p=r['players'][pid]
             if p['rank'] or r['ended']: continue
             t=now()
@@ -127,7 +129,7 @@ async def ws_handler(req):
             if not r['duration'] and p['p']>=2400*r['laps']:
                 r['rank']+=1;p['rank']=r['rank'];p['finish_ms']=max(0,t-r['at'])
                 if not r['deadline']:r['deadline']=t+60000
-                if all(q['rank'] for q in r['players'].values()):r['ended']=True
+                if all(q['rank'] for q in racers(r)):r['ended']=True
     if r and pid in r['players'] and r['players'][pid]['ws'] is ws:
         r['players'][pid]['ws']=None
         r['players'][pid]['disconnected']=now()
@@ -145,7 +147,7 @@ async def room_tick(r):
         r['pending']={k:v for k,v in r['pending'].items() if t-v[3]<5000}
         if not r['ended'] and not r['paused'] and ((r['duration'] and t>=r['at']+r['duration']*1000) or (not r['duration'] and r['deadline'] and t>=r['deadline'])):
             r['ended']=True
-            for j,p in enumerate(sorted(r['players'].values(),key=lambda p:(p['rank'] or 999,-p['p'])),1):p['rank']=j
+            for j,p in enumerate(sorted(racers(r),key=lambda p:(p['rank'] or 999,-p['p'])),1):p['rank']=j
         await broadcast(r,'snapshot',ended=r['ended'])
 async def tick(app):
     while True:
@@ -157,6 +159,7 @@ async def background(app):
     except asyncio.CancelledError:pass
 async def health(req): return web.Response(text='OK')
 async def status(req):
-    return web.json_response(dict(version=27,rooms=len(rooms),connected=sum(p['ws'] is not None and not p['ws'].closed for r in rooms.values() for p in r['players'].values()),reserved=sum(len(r['players']) for r in rooms.values()),capacity=MAX_PLAYERS,room_capacity=MAX_ROOM))
-app=web.Application();app.router.add_get('/health',health);app.router.add_get('/status',status);app.router.add_get('/',index);app.router.add_get('/ws',ws_handler);app.cleanup_ctx.append(background)
+    return web.json_response(dict(version=29,rooms=len(rooms),connected=sum(p['ws'] is not None and not p['ws'].closed for r in rooms.values() for p in r['players'].values()),reserved=sum(len(r['players']) for r in rooms.values()),capacity=MAX_PLAYERS,room_capacity=MAX_ROOM))
+async def teacher(req): return web.FileResponse(Path(__file__).with_name('teacher.html'))
+app=web.Application();app.router.add_get('/teacher',teacher);app.router.add_get('/health',health);app.router.add_get('/status',status);app.router.add_get('/',index);app.router.add_get('/ws',ws_handler);app.cleanup_ctx.append(background)
 if __name__=='__main__':web.run_app(app,host='0.0.0.0',port=int(os.getenv('PORT','8080')))
