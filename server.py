@@ -24,6 +24,14 @@ async def deliver(ws, payload):
     except (ConnectionError, RuntimeError, asyncio.TimeoutError):
         if not ws.closed:
             asyncio.create_task(ws.close(code=1013, message=b'Slow connection'))
+def spend_attack(r,p):
+    if r.get('learning','learning')=='normal': return True
+    saved=p['saved']
+    used=saved.get('attack_used',0)
+    if used>=saved.get('correct',0): return False
+    saved['attack_used']=used+1
+    return True
+
 def racers(r): return [p for p in r['players'].values() if not p.get('observer')]
 def public(p): return {**{k:v for k,v in p.items() if k not in ('ws','token','saved','last_state')},'correct':p['saved'].get('correct',0),'attempts':p['saved'].get('attempts',0),'connected':p['ws'] is not None and not p['ws'].closed}
 async def broadcast(r,typ,**kw):
@@ -108,7 +116,9 @@ async def ws_handler(req):
                 targets=[q for q in others if q['id']==m.get('target') and -35<q['p']-player['p']<=(1235 if kind=='missile' else 735)]
                 if not targets:
                     await ws.send_json(dict(type='attackResult',kind=kind,ok=False));continue
-                await ws.send_json(dict(type='attackResult',kind=kind,ok=True))
+            if not targets or not spend_attack(r,player):
+                await ws.send_json(dict(type='attackResult',kind=kind,ok=False));continue
+            await ws.send_json(dict(type='attackResult',kind=kind,ok=True))
             jobs=[]
             for q in targets:
                 token=secrets.token_hex(8)
@@ -129,6 +139,7 @@ async def ws_handler(req):
                 z=float(m['z']);lane=float(m['l']); ident=str(m['id'])[:32]
                 assert math.isfinite(z) and math.isfinite(lane) and abs(z-player['p'])<80 and abs(lane)<=1.35 and not player['rank']
             except (ValueError,TypeError,KeyError,AssertionError): continue
+            if not spend_attack(r,player): continue
             payload=json.dumps(dict(type='banana',owner=pid,z=z,l=lane,id=ident))
             await asyncio.gather(*(deliver(q['ws'],payload) for q in list(r['players'].values())))
         elif r and not r['players'][pid].get('observer') and typ=='removeBanana' and r['at']:
