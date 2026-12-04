@@ -211,7 +211,7 @@ async def background(app):
     except asyncio.CancelledError:pass
 async def health(req): return web.Response(text='OK')
 async def status(req):
-    return web.json_response(dict(version=33,rooms=len(rooms),connected=sum(p['ws'] is not None and not p['ws'].closed for r in rooms.values() for p in r['players'].values()),reserved=sum(len(r['players']) for r in rooms.values()),capacity=MAX_PLAYERS,room_capacity=MAX_ROOM))
+    return web.json_response(dict(version=35,rooms=len(rooms),connected=sum(p['ws'] is not None and not p['ws'].closed for r in rooms.values() for p in r['players'].values()),reserved=sum(len(r['players']) for r in rooms.values()),capacity=MAX_PLAYERS,room_capacity=MAX_ROOM))
 async def teacher(req): return web.FileResponse(Path(__file__).with_name('teacher.html'))
 app=web.Application();app.router.add_get('/teacher',teacher);app.router.add_get('/health',health);app.router.add_get('/status',status);app.router.add_get('/',index);app.router.add_get('/ws',ws_handler);app.cleanup_ctx.append(background)
 if __name__=='__main__':web.run_app(app,host='0.0.0.0',port=int(os.getenv('PORT','8080')))
